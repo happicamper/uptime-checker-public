@@ -81,7 +81,7 @@ def home_page():
         "valid urls": "/healthz and /status",
         "version": APP_VERSION,
         "environment": ENV_LABEL,
-        "test": "testing pipeline"
+        "test": "testing code change pipeline"
     }), 200
 
 if __name__ == '__main__':
