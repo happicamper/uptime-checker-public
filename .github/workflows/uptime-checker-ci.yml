@@ -1,0 +1,555 @@
+name: Scan pipeline
+
+on:
+  push: # trigger when pushed to main
+    branches: [main] 
+  pull_request: # trigger upon pull request
+    branches: [main]
+  workflow_dispatch: # manual trigger
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+env:
+  ECR_REPO: homelab/uptime-checker
+  IMAGE_TAG: ${{ github.sha }}
+  IMAGE_VERSION: 1.0.${{ github.run_number }}
+  AWS_REGION: ap-southeast-1
+jobs:
+  secrets:
+    name: secrets-scanning
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sca:
+    name: Dependency scan
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trivy fs scan report (json)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          format: json
+          output: trivy-fs.json
+
+      - name: Convert to human-readable format(table)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        if: always()
+        with:
+          scan-type: convert
+          scan-ref: trivy-fs.json
+          format: table
+          output: trivy-fs.txt
+
+      - name: convert to sarif
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        if: always()
+        with:
+          scan-type: convert
+          scan-ref: trivy-fs.json
+          format: sarif
+          output: trivy-fs.sarif
+      
+      - name: Show summary report
+        if: always()
+        run: |
+          {
+            echo "Trivy summary report"
+            echo "---------------------------"
+            cat trivy-fs.sarif
+            echo "---------------------------"
+          } >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload SARIF to Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-fs.sarif
+
+      - name: Upload Trivy results as artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-fs-report
+          path: |
+            trivy-fs.json
+            trivy-fs.txt
+            trivy-fs.sarif
+          retention-days: 30
+      
+      - name: Trivy scan(Gate)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+  sast:
+    name: SAST using Semgrep
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    env:
+      SEMGREP_RULES: p/docker p/python p/secrets p/owasp-top-ten
+    container:
+      image: semgrep/semgrep@sha256:25251de66c3b0fdea1c1c519bbc130170349f3da79edd517335b847f30d3c493 # v1.186.0
+    steps:
+      - name: checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Semgrep scan
+        id: scan
+        continue-on-error: true
+        run: |
+          semgrep ci \
+            --json-output=semgrep.json \
+            --sarif-output=semgrep.sarif \
+            --text-output=semgrep.txt
+      
+      - name: Upload SARIF to Security tab
+        if: always() && hashFiles('semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+      - name: Upload Semgrep outputs as Artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: semgrep-report
+          path: |
+            semgrep.json \
+            semgrep.sarif \
+            semgrep.txt 
+          retention-days: 30
+    
+      - name: Semgrep Scan Gate
+        run: |
+          python3 - <<'EOF'
+          import json, sys
+          try:
+            data = json.load(open("semgrep.json"))
+          except Exception as e:
+            sys.exit(f"Semgrep did not produce a valid report: {e}")
+          errors = [r for r in data["results"] if r["extra"]["severity"] == "ERROR"]
+          for r in errors:
+            print(f'{r["path"]}:{r["start"]["line"]} {r["check_id"]}')
+          sys.exit(1 if errors else 0)
+          EOF
+    
+  container-iac-security:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        
+      - name: Dockerfile lint using Hadolint
+        if: always()
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: Dockerfile
+          format: sarif
+          output-file: hadolint-dockerfile-report.sarif
+          failure-threshold: warning
+
+      - name: Upload hadolint dockerfile report to GitHub Actions Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: hadolint-dockerfile-report.sarif
+
+      - name: Trivy config scan(REPORT)
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          format: json
+          output: trivy-config-scan.json
+      
+      - name: Convert trivy-config-scan(SARIF)
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: convert
+          scan-ref: trivy-config-scan.json
+          format: sarif
+          output: trivy-config-scan.sarif
+
+      - name: Upload sarif to GitHub Actions Security tab
+        if: always() && hashFiles('trivy-config-scan.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-config-scan.sarif
+          category: trivy
+
+      - name: Convert trivy-config-scan(TABLE)
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: convert
+          scan-ref: trivy-config-scan.json
+          format: table
+          output: trivy-config-scan.txt
+        
+      - name: Upload Hadolint and Trivy Config reports as Artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-config-scan-report
+          path: |
+            hadolint-dockerfile-report.sarif
+            trivy-config-scan.json
+            trivy-config-scan.sarif
+            trivy-config-scan.txt
+          retention-days: 30
+
+  build-scan-image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: build image
+        id: build-image
+        run: |
+          docker build \
+            -t uptime-checker:${{ github.sha }} \
+            .
+      
+      - name: Trivy Image Scan(JSON)
+        if: steps.build-image.outcome == 'success'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: uptime-checker:${{ github.sha }}
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: json
+          output: trivy-scan-image.json
+      
+      - name: Trivy Image Scan Report(TABLE)
+        if: always() && hashFiles('trivy-scan-image.json') != ''
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: convert
+          scan-ref: trivy-scan-image.json
+          format: table
+          output: trivy-scan-image.txt
+
+      - name: Trivy Image Scan Report(SARIF)
+        if: always() && hashFiles('trivy-scan-image.json') != ''
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: convert
+          scan-ref: trivy-scan-image.json
+          format: sarif
+          output: trivy-scan-image.sarif
+
+      - name: Upload Trivy Image Scan SARIF to GitHub Actions Security
+        if: always() && hashFiles('trivy-scan-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-scan-image.sarif
+          category: trivy
+
+      - name: Upload trivy image scan report as artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-image-scan
+          path: |
+            trivy-scan-image.json
+            trivy-scan-image.sarif
+            trivy-scan-image.txt
+          retention-days: 30
+
+      - name: Trivy Image Scan(GATE)
+        if: steps.build-image.outcome == 'success'
+        id: gate-trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: uptime-checker:${{ github.sha }}
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Generate SBOM
+        if: steps.gate-trivy.outcome == 'success'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: uptime-checker:${{ github.sha }}
+          format: cyclonedx
+          output: sbom.cdx.json
+
+      - name: Upload SBOM as Artifact
+        if: always() && hashFiles('sbom.cdx.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-cyclonedx
+          path: sbom.cdx.json
+          retention-days: 30
+
+      - name: Save Image for Publishing
+        if: steps.build-image.outcome == 'success'
+        run: docker save uptime-checker:${{ github.sha }} --output scanned-image.tar
+
+      - name: Upload Image as Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scanned-image
+          path: scanned-image.tar
+          retention-days: 30
+
+  publish-image:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [build-scan-image]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    runs-on: ubuntu-latest
+    outputs:
+      image-uri: ${{ steps.push.outputs.image-uri }}
+      app-version: ${{ steps.push.outputs.app-version}}
+    steps:
+      - name: Download scanned image
+        id: download-image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scanned-image
+
+      - name: Load image into docker
+        if: steps.download-image.outcome == 'success' && hashFiles('scanned-image.tar') != ''
+        run: docker load --input scanned-image.tar
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+      
+      - name: Login to ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      - name: Upload image to ECR
+        id: push
+        run: |
+          IMAGE_URI="${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPO }}:${{ env.IMAGE_TAG }}"
+          VERSION_URI="${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPO }}:${{ env.IMAGE_VERSION }}"
+
+          docker tag uptime-checker:${{ github.sha }} "$IMAGE_URI"
+          docker tag uptime-checker:${{ github.sha }} "$VERSION_URI"
+
+          docker push "$IMAGE_URI"
+          docker push "$VERSION_URI"
+
+          echo "image-uri=$IMAGE_URI" >> $GITHUB_OUTPUT
+          echo "app-version=$IMAGE_VERSION" >> $GITHUB_OUTPUT
+
+  deploy-staging:
+    name: Deploy to Staging environment
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    needs: [publish-image]
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ap-southeast-1
+      ECS_CLUSTER: homelab-uptime-checker
+      ECS_SERVICE: homelab-uptime-checker-service-staging
+      CONTAINER_NAME: homelab-uptime-checker-service-staging
+      APP_ENV: staging
+    steps:
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+      - name: Fetch current task definition
+        shell: bash
+        run: |
+          TASK_DEF_ARN="$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE }} \
+            --query 'services[0].taskDefinition' \
+            --output text)"
+
+          test -n "$TASK_DEF_ARN" && test "$TASK_DEF_ARN" != "None"
+          aws ecs describe-task-definition \
+            --task-definition "$TASK_DEF_ARN" \
+            --query 'taskDefinition' \
+            --output json > task-definition.json
+
+      - name: Render task definition with the new scanned image
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@8d79160660ad39c402a16e5fc7cd2a32e8f7d6b7 # v1.9.1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ needs.publish-image.outputs.image-uri }}
+          environment-variables: |
+            APP_ENV=${{ env.APP_ENV }}
+            APP_VERSION=${{ needs.publish-image.outputs.app-version }}
+
+      - name: Deploy and wait for service stability (STAGING)
+        uses: aws-actions/amazon-ecs-deploy-task-definition@a00d4d57ac0de1a99b39fe469f3d898d38717c2b # v2.6.4
+        with:
+          cluster: ${{ env.ECS_CLUSTER }}
+          service: ${{ env.ECS_SERVICE }}
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          wait-for-service-stability: true
+
+  dast-staging:
+    name: DAST scan on Staging Environment
+    needs: [deploy-staging]
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Verify Staging Environment URL
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -z "${{ vars.APP_URL }}" ]; then
+            echo "APP_URL is not set. Please set the APP_URL variable in the repository settings."
+            exit 1
+          fi
+
+          case "${{ vars.APP_URL }}" in
+            https://*) ;;
+            *) echo "APP_URL must use HTTPS." >&2; exit 1 ;;
+          esac
+
+          curl --fail --silent --show-error \
+            --retry 12 --retry-connrefused --retry-delay 5 --retry-max-time 120 \
+            "${{ vars.APP_URL }}/healthz" >/dev/null
+          
+      - name: DAST full scan using ZAP OWASP
+        uses: zaproxy/action-full-scan@3c58388149901b9a03b7718852c5ba889646c27c # v0.13.0
+        with:
+          target: ${{ vars.APP_URL }}
+          cmd_options: '-r zap-report.html -J zap-report.json -T zap-report.md'
+      
+      - name: Upload ZAP reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zap-staging-report
+          path: |
+            zap-report.html
+            zap-report.json
+            zap-report.md
+          if-no-files-found: warn
+          retention-days: 30
+
+  deploy-prod:
+    if: >-
+      github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [publish-image, deploy-staging, dast-staging]
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      AWS_REGION: ap-southeast-1
+      ECS_CLUSTER: homelab-uptime-checker
+      ECS_SERVICE: homelab-uptime-checker-service-prod
+      CONTAINER_NAME: homelab-uptime-checker-service-prod
+      APP_ENV: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+
+      - name: Fetch current task definition for production
+        shell: bash
+        run: |
+          TASK_DEF_ARN="$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE }} \
+            --query 'services[0].taskDefinition' \
+            --output text)"
+
+          test -n "$TASK_DEF_ARN" && test "$TASK_DEF_ARN" != "None"
+          aws ecs describe-task-definition \
+            --task-definition $TASK_DEF_ARN \
+            --query 'taskDefinition' \
+            --output json > task-definition.json
+          
+      - name: Render task definition with the new scanned image for production
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@8d79160660ad39c402a16e5fc7cd2a32e8f7d6b7 # v1.9.1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ needs.publish-image.outputs.image-uri }}
+          environment-variables: |
+            APP_ENV=${{ env.APP_ENV }}
+            APP_VERSION=${{ needs.publish-image.outputs.app-version }}
+
+      - name: Deploy and wait for service stability (PRODUCTION)
+        uses: aws-actions/amazon-ecs-deploy-task-definition@a00d4d57ac0de1a99b39fe469f3d898d38717c2b # v2.6.4
+        with:
+          cluster: ${{ env.ECS_CLUSTER }}
+          service: ${{ env.ECS_SERVICE }}
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          wait-for-service-stability: true
+
+
+
+
+
+
+
+
+
+        
+
+    

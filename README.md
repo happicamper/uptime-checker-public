@@ -1,0 +1,224 @@
+# Homelab Uptime Checker
+
+A small Flask and Redis service for registering URLs and periodically checking their availability. The repository also contains a container build, local Docker Compose setup, AWS infrastructure-as-code, and a GitHub Actions security and deployment pipeline.
+
+> **Project status:** portfolio / homelab project. The API is intentionally small; review the security and operational limitations below before exposing it to untrusted users or relying on it for production monitoring.
+
+## What it demonstrates
+
+- Python service development with Flask, Redis, and an asynchronous background polling loop.
+- Container hardening with a multi-stage, digest-pinned Debian image, a non-root runtime user, and a container health check.
+- AWS infrastructure provisioning with Terraform: VPC, load balancer, DNS, ACM, ECR, ECS/Fargate, and IAM roles.
+- GitHub Actions CI/CD with secret, dependency, source, configuration, and container-image scanning.
+- Short-lived AWS credentials for GitHub Actions using OIDC rather than stored AWS access keys.
+- Staged delivery: publish an image, deploy to staging, run a DAST job, then make production deployment subject to the GitHub environment's protection rules.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client[API client] -->|HTTPS| DNS[Route 53]
+    DNS --> ALB[Application Load Balancer<br/>ACM certificate]
+    ALB -->|host-based routing| ECS[ECS on Fargate]
+
+    subgraph Task[ECS task]
+        App[Flask uptime-checker]
+        Redis[(Redis sidecar)]
+        App <--> Redis
+    end
+    ECS --> Task
+
+    Actions[GitHub Actions] -->|scanned, tagged image| ECR[Amazon ECR]
+    Actions -->|OIDC deployment role| ECS
+    TF[Terraform] --> AWS[AWS infrastructure]
+    AWS --> DNS
+    AWS --> ALB
+    AWS --> ECS
+    AWS --> ECR
+```
+
+Terraform configures staging and production hostnames on an HTTPS Application Load Balancer. ECS tasks run in private subnets without public IP addresses; the load balancer forwards application traffic to port `5000`. The app and Redis run as containers in the same ECS task.
+
+## Technology
+
+| Area | Tools |
+| --- | --- |
+| Application | Python, Flask, Redis, Requests |
+| Containers | Docker, Docker Compose |
+| Cloud | AWS, ECS/Fargate, ECR, ALB, Route 53, ACM, VPC |
+| Infrastructure as code | Terraform |
+| CI/CD and security | GitHub Actions, Gitleaks, Trivy, Semgrep, Hadolint, OWASP ZAP |
+
+## API
+
+The service listens on the configured `HOST_IP` and `HOST_PORT` (defaults in the image are `127.0.0.1:5000`).
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/` | Returns a welcome message, app version, and environment label. |
+| `GET` | `/healthz` | Checks Redis connectivity; returns `200` when available and `503` otherwise. |
+| `POST` | `/urls` | Adds a URL to the set of URLs being monitored. |
+| `GET` | `/status` | Returns the latest recorded status for monitored URLs. |
+
+Register a URL:
+
+```bash
+curl -X POST http://localhost:5000/urls \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com"}'
+```
+
+Example response:
+
+```json
+{
+  "message": "URL has been added",
+  "url": "https://example.com"
+}
+```
+
+The worker checks registered URLs every 10 seconds, with a 5-second request timeout. A status entry includes `state`, HTTP `code`, and measured `latency` in milliseconds. A newly registered URL may not appear in `/status` until its first check completes.
+
+## Run locally
+
+### Build and run the app with Docker
+
+Docker and Docker networking are required. Start Redis and wait for it to answer:
+
+```bash
+docker network create uptime-checker
+docker run -d --name uptime-redis --network uptime-checker redis:7-alpine
+docker exec uptime-redis redis-cli ping
+```
+
+Build and run the application container:
+
+```bash
+docker build -t uptime-checker:local .
+docker run --rm --name uptime-checker \
+  --network uptime-checker \
+  -p 5000:5000 \
+  -e REDIS_HOST=uptime-redis \
+  -e REDIS_PORT=6379 \
+  -e HOST_IP=0.0.0.0 \
+  -e HOST_PORT=5000 \
+  uptime-checker:local
+```
+
+Check the health endpoint at `http://localhost:5000/healthz`. To stop the Redis container and remove the network:
+
+```bash
+docker rm -f uptime-redis
+docker network rm uptime-checker
+```
+
+### Use Docker Compose
+
+`compose.yaml` runs Redis and the application with health checks and restrictive container settings. Before starting it, create a local `.env` file with:
+
+```dotenv
+REDIS_HOST=db
+REDIS_PORT=6379
+HOST_IP=0.0.0.0
+HOST_PORT=5000
+```
+
+Then run:
+
+```bash
+docker compose up -d
+docker compose logs -f uptime
+```
+
+The Compose file currently references a published ECR image rather than building from the local Dockerfile. Pulling it requires access to that ECR repository. Use the Docker build instructions above to run the current source locally.
+
+## Configuration
+
+| Variable | Purpose | Example |
+| --- | --- | --- |
+| `REDIS_HOST` | Redis hostname reachable by the app container | `db` in Compose; `localhost` for a local Python process |
+| `REDIS_PORT` | Redis port | `6379` |
+| `HOST_IP` | Address the Flask app binds to | `0.0.0.0` in a container |
+| `HOST_PORT` | Application listening port | `5000` |
+| `APP_ENV` | Environment label returned by `/` | `staging`, `production`, or `local` |
+| `APP_VERSION` | Version returned by `/` | Set during deployment |
+
+The application requires the Redis and host settings at runtime. `APP_ENV` and `APP_VERSION` have application defaults.
+
+## CI/CD and security checks
+
+The workflow is defined in [`.github/workflows/uptime-checker-ci.yml`](.github/workflows/uptime-checker-ci.yml). It runs on pull requests and pushes to `main`, and can also be started manually.
+
+The pipeline includes:
+
+1. **Secret scanning** with Gitleaks.
+2. **Dependency and filesystem scanning** with Trivy.
+3. **Static analysis** with Semgrep.
+4. **Container and infrastructure checks** with Hadolint and Trivy.
+5. **Image scanning and SBOM generation** before the image is published.
+6. **Image publishing** to ECR, followed by an ECS staging deployment.
+7. **Staging DAST** and a production deployment job that depends on the staging path.
+
+Configure the GitHub `staging` environment with the staging application URL and AWS role settings required by the workflow. The production job uses the `production` environment, but **the YAML declaration alone does not require approval**. In GitHub repository settings, configure required reviewers, prevent self-review, restrict deployments to `main`, and disable administrator bypass where available.
+
+### Current pipeline follow-ups
+
+- The committed DAST job references `TARGET_URL` in its shell without assigning it, and uses `-T` for a Markdown report option. Resolve these before relying on the scan as a successful production gate.
+- The workflow does not currently run an application unit or integration test suite. Add tests and a test job as the app grows.
+- Confirm production environment protection rules in GitHub settings; those rules are not stored in this repository.
+
+## AWS infrastructure
+
+Terraform configuration is in [`terraform/`](terraform/). It provisions the VPC and subnets, ECS cluster and services, ECR repositories, security groups, public DNS records, an ACM certificate, an Application Load Balancer, and GitHub OIDC IAM roles.
+
+The deployment roles are intended to separate image publishing from ECS deployment and scope access to configured repositories and services. The ECS tasks are configured without public IP addresses, and the task security group allows application traffic from the load balancer.
+
+### Prerequisites
+
+- An AWS account and credentials for the Terraform provider.
+- Terraform and AWS CLI installed.
+- The S3 backend bucket configured in `terraform/backend.tf` already exists and is accessible.
+- A Route 53 hosted zone and domain names for staging and production.
+- Environment-specific Terraform values and GitHub OIDC settings.
+
+Review `terraform/terraform.tfvars.sample` and the Terraform variables before planning changes. Typical validation commands are:
+
+```bash
+terraform -chdir=terraform init
+terraform -chdir=terraform fmt -check -recursive
+terraform -chdir=terraform validate
+terraform -chdir=terraform plan
+```
+
+Review the plan carefully before applying infrastructure changes; AWS resources such as NAT gateways, load balancers, and Fargate tasks can incur charges.
+
+## Repository layout
+
+```text
+.
+├── app/
+│   └── uptime-checker.py       # Flask API and background checker
+├── terraform/                  # AWS infrastructure and GitHub OIDC roles
+├── .github/
+│   ├── workflows/              # CI, scans, and deployment pipeline
+│   └── dependabot.yml          # GitHub Actions dependency updates
+├── Dockerfile                  # Multi-stage application image
+├── compose.yaml                # Local Redis + application containers
+├── requirements.txt            # Python runtime dependencies
+└── README.md
+```
+
+## Security and operational considerations
+
+- **Treat submitted URLs as untrusted input.** The current API has no authentication and accepts user-provided URLs with minimal validation. Do not expose it to untrusted networks without authentication, URL and destination validation, and appropriate network egress controls.
+- **The app uses Flask's built-in development server.** Use a production WSGI server and appropriate worker/process settings before production use.
+- **Redis is a sidecar in the ECS task.** The current topology is single-task oriented and does not provide a managed, shared, durable Redis service. Monitoring state can be lost when the task is replaced.
+- **Audit Terraform values before publishing.** `terraform/terraform.tfvars` is currently tracked in this repository. Review it and the repository history for credentials or private environment values; keep secrets out of version control and use GitHub secrets or a dedicated secret manager.
+- **Review cloud costs and state handling.** Protect the remote Terraform state backend and check the proposed resource plan before applying.
+
+## Suggested next steps
+
+- Add unit tests for the API and checker, plus integration tests using a disposable Redis instance.
+- Validate URL schemes and destinations, add authentication and rate limiting, and define an explicit network egress policy.
+- Replace the development server and decide on durable/shared storage if the service needs to scale beyond a single task.
+- Fix and verify the staging DAST configuration, then enforce production approvals through GitHub environment protection.
