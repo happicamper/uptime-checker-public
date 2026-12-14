@@ -80,7 +80,8 @@ def home_page():
         "message": "Welcome",
         "valid urls": "/healthz and /status",
         "version": APP_VERSION,
-        "environment": ENV_LABEL
+        "environment": ENV_LABEL,
+        "test": "testing pipeline"
     }), 200
 
 if __name__ == '__main__':
