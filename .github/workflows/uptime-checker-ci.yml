@@ -472,7 +472,7 @@ jobs:
         uses: zaproxy/action-full-scan@3c58388149901b9a03b7718852c5ba889646c27c # v0.13.0
         with:
           target: ${{ vars.APP_URL }}
-          cmd_options: '-r zap-report.html -J zap-report.json -T zap-report.md'
+          cmd_options: '-r zap-report.html -J zap-report.json -w zap-report.md'
       
       - name: Upload ZAP reports
         if: always()
